@@ -10,7 +10,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 
-import 'package:http/http.dart' as http;
+import 'package:flutter/services.dart';
 
 /// The result of evaluating a [Letter] of a guess against the hidden word.
 enum HitType {
@@ -50,9 +50,9 @@ const List<String> legalGuesses = [
   'abort',
 ];
 
-/// A failure while fetching or parsing the Russian word list.
-class RussianWordApiException implements Exception {
-  const RussianWordApiException(this.message);
+/// A failure while loading or parsing the bundled Russian word list.
+class RussianWordListException implements Exception {
+  const RussianWordListException(this.message);
 
   final String message;
 
@@ -60,97 +60,7 @@ class RussianWordApiException implements Exception {
   String toString() => message;
 }
 
-enum RussianWordValidation { noun, notFound, notNoun, numeral }
-
-const String _wiktionaryApiHost = 'ru.wiktionary.org';
-
-Future<Map<String, List<String>>> _loadRussianWordCategories(
-  List<String> words,
-) async {
-  final response = await http
-      .get(
-        Uri.https(_wiktionaryApiHost, '/w/api.php', {
-          'action': 'query',
-          'prop': 'categories',
-          'titles': words.join('|'),
-          'cllimit': 'max',
-          'format': 'json',
-          'formatversion': '2',
-          'origin': '*',
-        }),
-        headers: const {'User-Agent': 'Birdle/0.1 (Russian word game)'},
-      )
-      .timeout(const Duration(seconds: 15));
-
-  if (response.statusCode != 200) {
-    throw RussianWordApiException(
-      'Проверка русских слов недоступна (HTTP ${response.statusCode}).',
-    );
-  }
-
-  final decoded = jsonDecode(response.body);
-  if (decoded is! Map<String, dynamic> ||
-      decoded['query'] is! Map<String, dynamic>) {
-    throw const RussianWordApiException(
-      'Не удалось прочитать ответ словаря.',
-    );
-  }
-
-  final pages = (decoded['query'] as Map<String, dynamic>)['pages'];
-  if (pages is! List) {
-    throw const RussianWordApiException(
-      'В ответе словаря отсутствует список слов.',
-    );
-  }
-
-  final categoriesByWord = <String, List<String>>{};
-  for (final page in pages) {
-    if (page is! Map<String, dynamic> || page['title'] is! String) continue;
-    if (page.containsKey('missing')) continue;
-
-    final categories = page['categories'];
-    categoriesByWord[(page['title'] as String).toLowerCase()] = categories is List
-        ? categories
-              .whereType<Map<String, dynamic>>()
-              .map((category) => category['title'])
-              .whereType<String>()
-              .toList()
-        : const [];
-  }
-
-  return categoriesByWord;
-}
-
-bool _hasRussianNounCategory(Iterable<String> categories) {
-  var hasNoun = false;
-  var hasNumeral = false;
-
-  for (final category in categories) {
-    final title = category.replaceFirst('Категория:', '').toLowerCase();
-    if (title.contains('числительн')) {
-      hasNumeral = true;
-    }
-    if (title == 'русские существительные' ||
-        title.startsWith('существительные ') && title.endsWith('/ru') ||
-        title.startsWith('формы существительных/') && title.endsWith('/ru')) {
-      hasNoun = true;
-    }
-  }
-
-  return hasNoun && !hasNumeral;
-}
-
-RussianWordValidation _classifyRussianWord(
-  List<String>? categories,
-) {
-  if (categories == null) return RussianWordValidation.notFound;
-  if (categories.any((category) => category.toLowerCase().contains('числительн'))) {
-    return RussianWordValidation.numeral;
-  }
-  return _hasRussianNounCategory(categories)
-      ? RussianWordValidation.noun
-      : RussianWordValidation.notNoun;
-}
+enum RussianWordValidation { noun, notFound }
 
 /// Game state of a single round of Birdle,
 /// a five-letter word-guessing game similar to Wordle.
@@ -170,97 +80,86 @@ class Game {
   /// If [seed] is provided, the hidden word is
   /// chosen deterministically from [legalWords],
   /// otherwise it is selected at random.
-  Game({
-    this.maxGuesses = defaultMaxGuesses,
-    this.seed,
+  factory Game({
+    int maxGuesses = defaultMaxGuesses,
+    int? seed,
     String? wordToGuess,
     List<String>? wordPool,
-  }) : _wordToGuess = wordToGuess == null
-           ? _generateInitialWord(seed)
-           : Word.fromString(wordToGuess),
-       _wordPool = wordPool,
-      _guesses = List<Word>.filled(maxGuesses, Word.empty());
+  }) => Game._(
+    maxGuessesArg: maxGuesses,
+    seedArg: seed,
+    wordToGuessArg: wordToGuess,
+    russianWords: wordPool,
+  );
 
-  /// Downloads the Russian word list and creates a game with a random
-  /// five-letter Cyrillic word.
+  Game._({
+    required int maxGuessesArg,
+    required int? seedArg,
+    required String? wordToGuessArg,
+    required List<String>? russianWords,
+  }) : maxGuesses = maxGuessesArg,
+       seed = seedArg,
+       _wordPool = russianWords,
+       _wordToGuess = wordToGuessArg == null
+           ? _generateInitialWord(seedArg)
+           : Word.fromString(wordToGuessArg),
+       _guesses = List<Word>.filled(maxGuessesArg, Word.empty());
+
+  /// Loads the bundled Russian noun list and creates a random game.
   static Future<Game> createRussian({
     int maxGuesses = Game.defaultMaxGuesses,
   }) async {
-    final response = await http
-        .get(
-          Uri.parse(
-            'https://raw.githubusercontent.com/hingston/russian/master/10000-russian-words-cyrillic-only.txt',
-          ),
-        )
-        .timeout(const Duration(seconds: 15));
-
-    if (response.statusCode != 200) {
-      throw RussianWordApiException(
-        'Словарь недоступен (HTTP ${response.statusCode}).',
-      );
+    final csv = await rootBundle.loadString('assets/nouns.csv');
+    final lines = const LineSplitter().convert(csv);
+    if (lines.isEmpty ||
+        lines.first.replaceFirst('\uFEFF', '') != 'lemma,Number') {
+      throw const FormatException('Некорректный заголовок CSV словаря.');
     }
 
+    final words = <String>{};
     final russianWordPattern = RegExp(r'^[а-яё]{5}$');
-    final russianFiveLetterWords = response.body
-        .split(RegExp(r'\s+'))
-        .map((word) => word.toLowerCase())
-        .where(russianWordPattern.hasMatch)
-        .toSet()
-        .toList();
-
-    if (russianFiveLetterWords.isEmpty) {
-      throw const RussianWordApiException(
-        'В загруженном словаре нет подходящих слов.',
-      );
-    }
-
-    russianFiveLetterWords.shuffle();
-
-    String? word;
-    List<String>? russianNounWords;
-    for (var start = 0; start < russianFiveLetterWords.length; start += 50) {
-      final candidates = russianFiveLetterWords.skip(start).take(50).toList();
-      final categoriesByWord = await _loadRussianWordCategories(candidates);
-      final nouns = candidates
-          .where(
-            (candidate) => _hasRussianNounCategory(
-              categoriesByWord[candidate] ?? const [],
-            ),
-          )
-          .toList();
-
-      if (nouns.isNotEmpty) {
-        word = nouns[Random().nextInt(nouns.length)];
-        russianNounWords = nouns;
-        break;
+    for (final line in lines.skip(1)) {
+      if (line.isEmpty) continue;
+      final columns = line.split(',');
+      if (columns.length != 2 || int.tryParse(columns[1]) == null) {
+        throw const FormatException('Некорректная строка CSV словаря.');
       }
+
+      final word = _normalizeRussianWord(columns[0]);
+      if (!russianWordPattern.hasMatch(word)) {
+        throw const FormatException(
+          'В словаре найдено слово неверного формата.',
+        );
+      }
+      words.add(word);
     }
 
-    if (word == null) {
-      throw const RussianWordApiException(
-        'В словаре не нашлось пятибуквенных существительных.',
-      );
+    if (words.isEmpty) {
+      throw const RussianWordListException('В локальном словаре нет слов.');
     }
+    final russianNounWords = words.toList();
 
     return Game(
       maxGuesses: maxGuesses,
-      wordToGuess: word,
+      wordToGuess: russianNounWords[Random().nextInt(russianNounWords.length)],
       wordPool: russianNounWords,
     );
   }
 
-  /// Whether [guess] is a Russian noun and is not a numeral.
-  static Future<RussianWordValidation> validateRussianGuess(String guess) async {
-    final normalizedGuess = guess.trim().toLowerCase();
+  /// Whether [guess] is present in the bundled list of Russian nouns.
+  RussianWordValidation validateRussianGuess(String guess) {
+    final normalizedGuess = _normalizeRussianWord(guess);
     if (!RegExp(r'^[а-яё]{5}$').hasMatch(normalizedGuess)) {
       return RussianWordValidation.notFound;
     }
 
-    final categoriesByWord = await _loadRussianWordCategories([
-      normalizedGuess,
-    ]);
-    return _classifyRussianWord(categoriesByWord[normalizedGuess]);
+    return _wordPool?.contains(normalizedGuess) == true
+        ? RussianWordValidation.noun
+        : RussianWordValidation.notFound;
   }
+
+  static String _normalizeRussianWord(String word) =>
+      word.trim().toLowerCase().replaceAll('ё', 'е').replaceAll('e', 'е');
 
   /// The maximum number of guesses allowed in this game.
   final int maxGuesses;
@@ -321,9 +220,7 @@ class Game {
     final wordPool = _wordPool;
     _wordToGuess = wordPool == null
         ? _generateInitialWord(seed)
-        : Word.fromString(
-            wordPool[Random().nextInt(wordPool.length)],
-          );
+        : Word.fromString(wordPool[Random().nextInt(wordPool.length)]);
     _guesses = List<Word>.filled(maxGuesses, Word.empty());
   }
 
